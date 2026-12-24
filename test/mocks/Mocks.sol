@@ -241,7 +241,7 @@ contract DoninkTestToken {
         return _finish(_move(from, to, amount));
     }
 
-    function _move(address from, address to, uint256 amount) internal returns (bool) {
+    function _move(address from, address to, uint256 amount) internal virtual returns (bool) {
         if (flavour == 3) return false;
         balanceOf[from] -= amount;
         uint256 fee = flavour == 1 ? amount / 100 : 0;
