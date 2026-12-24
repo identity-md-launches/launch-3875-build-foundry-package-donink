@@ -10,13 +10,13 @@ need the deployed contract or a decision from BananaLabs or Hookit.
 | Authenticate first | Done. `onLaunch` checks the registered hook, `key.hooks` and the pool id before anything else; every other callback checks `(msg.sender, poolId)` first. | `src/base/HookPluginBase.sol`; `test_onLaunch_revertsFor*`, `test_unusedCallbacks_…` |
 | State keyed by (hook, poolId) | Done. Launch flag, config and counters are `mapping(hook => mapping(poolId => …))`. | `test_afterSwap_stateIsKeyedByHookAndPool` |
 | Bounded gas | Done. No loop and no external call in any swap-time callback. | `test_afterSwap_makesNoExternalCall` |
-| Declared gas >= 2x measured | Done. Launch 400,000 declared, 145,173 measured. After-swap 100,000 declared, 33,074 measured on the first swap of a pool (all storage cold), 15,991 after. | `test_*_gasIsAtMostHalfTheDeclaredGas`; fork test against the live registry |
-| Exact return shapes | Done. See the table below. | `test_unusedCallbacks_areAuthenticatedNoOpsWithExactShapes` |
-| Intents within `ctx.available` | Done. One PAY of the allotment, capped at 2^128 - 1; rebate 0. | `testFuzz_afterSwap_neverRevertsAndStaysWithinAvailable` |
+| Declared gas >= 2x measured | Local harness passed. Launch 400,000 declared, 147,820 measured. Swap 100,000 declared, 35,721 first and 18,638 subsequent. Repeat on the target fork. | `test_*_gasIsAtMostHalfTheDeclaredGas`; fork test against the live registry |
+| Exact return shapes | Matches the bundled ABI. Two differences from the appendix need confirmation. | `test_unusedCallbacks_areAuthenticatedNoOpsWithExactShapes` |
+| Intents within `ctx.available` | Zero rebate. One PAY for a positive allotment, capped at 2^128 - 1. | `testFuzz_afterSwap_neverRevertsAndStaysWithinAvailable` |
 | Receivers have code on chain | Done. `onLaunch` rejects a payee without code. | `test_onLaunch_rejectsPayeeWithoutCode` |
-| Never revert on valid swap input | Done. Every `AfterSwapCtx` field is fuzzed. | same fuzz test |
+| Never revert on valid swap input | Tested for launched pairs with sufficient gas and fuzzed contexts. | same fuzz test |
 | No PoolManager call from a callback | Done. The plugin never calls the PoolManager. | `test_afterSwap_makesNoExternalCall` |
-| PAY target never hook C, the PoolManager or a Hookit vault | Done for the hook, the plugin and the DONINK vault at launch. The target is a charity wallet or a DONINK receiver, so it cannot be a Hookit contract unless the registry admin registers one as a charity wallet. | `test_onLaunch_rejectsHookPluginOrVaultAsPayee` |
+| PAY target never hook C, the PoolManager or a Hookit vault | Partial. Launch excludes the calling hook, plugin and DONINK vault. Review PoolManager and other infrastructure exclusions manually before registration. | `test_onLaunch_rejectsHookPluginOrVaultAsPayee` |
 
 ## Return shapes
 
@@ -26,12 +26,12 @@ need the deployed contract or a decision from BananaLabs or Hookit.
 | 1, 2 | `beforeInitializePlugin`, `afterInitializePlugin` | 0 bytes |
 | 3, 5 | `beforeAddLiquidityPlugin`, `beforeRemoveLiquidityPlugin` | 64 bytes: `(uint8 0, uint16 0)` |
 | 4, 6 | `afterAddLiquidityPlugin`, `afterRemoveLiquidityPlugin` | 96 bytes: `(0, [])` |
-| 7 | `beforeSwapPlugin` | 160 bytes, all zero (the live interface's five-word `BeforeSwapResult`) |
+| 7 | `beforeSwapPlugin` | 160 bytes, all zero (the bundled interface’s five-word `BeforeSwapResult`) |
 | 8 | `afterSwapPlugin` | 96 bytes `(0, [])`, or 192 bytes `(0, [PAY(target, amount)])` |
 | 9 | `beforeDonatePlugin` | 64 bytes: `(uint8 0, uint16 0)` |
 | 10 | `afterDonatePlugin` | 96 bytes: `(0, [])` |
 
-Only point 8 is subscribed. The others exist so the plugin implements the whole interface.
+Only point 8 is subscribed after launch. The others exist so the plugin implements the whole interface.
 
 ## Declaration for `ModuleRegistry.addModule`
 
@@ -48,12 +48,25 @@ Only point 8 is subscribed. The others exist so the plugin implements the whole 
 | `compat` | empty: no groups, no forbidden built-ins, no incompatibilities |
 | `metadataHash` | Hookit's review hash |
 
-The fork test `test_fork_liveRegistryAcceptsTheDeclaration` calls the live `addModule` with these values as the
-registry's admin and it succeeds. At the time of that run the live HookRegistry reported `apiVersionMask() == 6`,
-which includes bit 1.
+The fork test `test_fork_liveRegistryAcceptsTheDeclaration` impersonates the registry admin and exercises `addModule` on forked state. Only the authorized registry operator can complete actual registration. The manifest script does not submit anything.
+
+## Reproduce the review
+
+Run from the repository root. The gas numbers above are `MockHookC.lastGasUsed()` from the local gas tests with Forge 1.9.0 and this repository’s compiler settings. Compare the nested call measurements with 200,000 for launch and 50,000 for swap. Whole-test gas includes setup and assertions.
+
+```sh
+forge test --match-test gasIsAtMostHalfTheDeclaredGas -vvvv
+forge test --match-contract ScriptsTest -vv
+INK_RPC_URL=https://rpc-gel.inkonchain.com forge test --match-contract InkForkTest -vv
+```
+
+Record the fork block, compiler configuration, revision and trace. The Ink test replaces Hook C code with a harness using `vm.etch`. Check registration and API mask compatibility again on the intended chain. A skipped test supplies no evidence.
 
 ## Before submitting
 
+- [ ] Confirm the five-word before-swap result and the two 96-byte liquidity-after returns with Hookit. The requested appendix specifies four words and zero bytes respectively.
+- [ ] Require an independent review, including the late-bind payout race and the off-chain controls on admin-selected recipients.
+- [ ] Confirm Factory C enablement before any real pool launch. Rehearse the actual factory and hook settlement path when available.
 - [ ] Deploy with `script/DeployDonink.s.sol` (README, "Deployment") and verify both contracts on the explorer.
 - [ ] The Ledger calls `vault.acceptRegistryAdmin()`.
 - [ ] Generate the manifest from the deployed plugin: `script/WorkshopManifest.s.sol`. Check that `codehash` equals
@@ -66,7 +79,8 @@ which includes bit 1.
       `PoolManager.unlock`. It cannot run while the PoolManager is unlocked.
 - [ ] Register at least one fallback-eligible charity and the direct charities before the first launch.
 - [ ] For a direct-mode pool, confirm the charity wallet is a contract that can move ERC-6909 claims.
-- [ ] Have the package reviewed by someone independent before real funds flow.
+- [ ] Compare chain ID 57073, registry, plugin, vault, both runtime codehashes, empty custody, compatibility and all limits against independent reads. Supply the final metadata hash separately. The manifest contains a decimal string for caps and a padded hex form.
+- [ ] Record the campaign opening receipt and confirm the receiver has code, the reverse mapping matches and the target can handle the selected quote currency.
 
 ## Launch init data
 
@@ -77,4 +91,4 @@ which includes bit 1.
 | 1 direct | a direct campaign of the vault | `vault.campaign(id).payee` |
 | 2 X | an X campaign of the vault | `vault.campaign(id).receiver` |
 
-`vault.campaignRoute(campaignId)` returns the mode and the payee a launch must use.
+Read `vault.campaignRoute(campaignId)` as `(kind, subject, target, active)`. Require active, match subject to the approved charity ID or X key, and encode only kind, campaign ID and target. Confirm the slot has both caps. An active X route alone says nothing about sunset, fallback revocation or claim status.

@@ -1,29 +1,57 @@
 # DONINK charity contracts for Hookit on Ink
 
-Foundry package for DONINK, BananaLabs' charity platform on Ink L2 (chain 57073). Two contracts for the Hookit
-Plugin SDK (plugin API v3), with tests, scripts and docs. Nothing here is deployed: the team deploys on Ink.
+DONINK is BananaLabs’ Foundry package for routing charity fees on Ink L2 (chain 57073).
+Master Hook C calls a Hookit API v3 plugin that requests payment to a verified charity wallet or an X campaign receiver. The vault tracks donations, escrow and payouts.
+
+**Review only. Do not use real funds.** No DONINK deployment or website ships here. Factory C builder launches are pending and the Ink swap test substitutes mock hook code. [REVIEW.md](REVIEW.md) is an earlier builder review. Independent review and a real launch test are outstanding.
+
+- Direct recipients need to move PoolManager claims. An incompatible wallet can strand funds.
+- The admin verifies identities off chain. The contracts do not exclude BananaLabs or ops from registered or bound wallets by address.
+- A claim bound at or after sunset can compete with a fallback sweep once unlocked. The first successful payout sends the entire currency balance to its designated recipient.
+
+## Build and test
+
+From the repository root with Foundry (tested with Forge 1.9.0) and Solidity 0.8.26, run the following. The Solidity libraries are vendored. Install or cache that compiler before working offline. Leave RPC variables unset for local tests.
+
+```sh
+forge build
+forge test
+forge fmt --check
+```
+
+The local suite includes unit, fuzz, stateful invariant, script and wallet gas tests. Expect 14 fork skips without URLs. For optional fork coverage, use an Ink endpoint and, separately, set `MAINNET_RPC_URL` to an Ethereum archive endpoint before running the second command.
+
+```sh
+INK_RPC_URL=https://rpc-gel.inkonchain.com forge test --match-contract InkForkTest -vv
+forge test --match-contract MainnetForkTest -vv
+```
+
+Ink uses latest unless `INK_FORK_BLOCK` is nonzero. Five tests cover dependency reads, a harness at Hook C, an impersonated registry admin, redemption and donations. Nine Ethereum tests use block 26,701,824 with mock Hookit contracts and real forked tokens and PoolManager. Neither suite launches through Factory C.
+
+## Try a campaign locally
+
+```sh
+forge test --match-test test_e2e_xMode_usdg_swapToClaimWallet -vvvv
+forge test --match-test test_directMode_claimsBecomeTokensThroughTheCampaignReceiver -vv
+forge script script/DeployDonink.s.sol:DeployDonink
+```
+
+In the first trace, find two `CharityFeeRouted` amounts of 3,500,000 and 1,500,000. The mock USDG receiver forwards 5,000,000 base units. Look for one `Credited` and one `PaidOut` after simulated time advances. The second test exercises direct claim conversion. The last command rehearses deployment with local mocks in a fresh shell without DONINK overrides. No key or RPC is needed.
+
+See the [function and error reference](docs/API.md), [accounting and security notes](docs/INVARIANTS.md), [Workshop checklist](docs/WORKSHOP_CHECKLIST.md) and [website integration guide](docs/FRONTEND.md).
+
+## Package
 
 | Contract | What it is |
 | --- | --- |
-| `src/DoninkCharityHook.sol` | The Hookit plugin Master hook C calls. Pays the whole charity share by one PAY intent. Adminless, immutable, holds no funds. |
+| `src/DoninkCharityHook.sol` | The Hookit plugin Master hook C calls. Requests one capped PAY for positive availability. Adminless, immutable, no custody. |
 | `src/DoninkCharityVault.sol` | Verified Charity Registry, one-shot plugin binding, direct campaigns and the X-profile claim escrow. |
 | `src/DoninkXEscrowReceiver.sol` | The CREATE2 deposit address of one campaign. Redeems PoolManager claims and forwards everything to the vault. |
 | `src/base/HookPluginBase.sol` | Plugin base: authentication, one-shot launch per (hook, poolId), exact-shape no-ops. |
 
-Further reading: [docs/INVARIANTS.md](docs/INVARIANTS.md), [docs/WORKSHOP_CHECKLIST.md](docs/WORKSHOP_CHECKLIST.md),
-[docs/FRONTEND.md](docs/FRONTEND.md), [REVIEW.md](REVIEW.md).
+## Ink integration addresses
 
-## Status
-
-- The offline suite covers deployment, manifest generation, vault and plugin behavior, fuzz cases and invariants.
-  Five Ink fork tests use `INK_RPC_URL` and nine Ethereum fork tests use `MAINNET_RPC_URL` when configured.
-- The fork tests were run against live Ink state through `https://rpc-gel.inkonchain.com` and passed, including the
-  live ModuleRegistry accepting this plugin's declaration and the receiver redeeming real USDG and ETH claims on the
-  live PoolManager.
-- Factory C builder-hook launches are not enabled on Hookit yet, so no real pool has run this plugin. The package is
-  review-ready, not production-proven. It has not had an independent audit: see [REVIEW.md](REVIEW.md).
-
-## Live Ink addresses used
+These are target addresses for the team to verify before deployment. The Ledger is the intended nominee.
 
 | Name | Address |
 | --- | --- |
@@ -36,10 +64,9 @@ Further reading: [docs/INVARIANTS.md](docs/INVARIANTS.md), [docs/WORKSHOP_CHECKL
 | $DONINK | `0x3a1C386C736e640f85D72A384C52A006Bd3b3Bb8` |
 | BananaLabs Ledger (registry admin) | `0x506AEC168001d147af25844cCa71d53ca8235C52` |
 
-All have code on Ink except the Ledger, which is an account. `src/interfaces/IHookPlugin.sol` is the verified source
-of the interface compiled into the live hook C (Sourcify, chain 57073), copied unchanged.
-
 ## How the money moves
+
+The approved fee model below depends on Hookit configuration. Confirm it before launch. DONINK implements the plugin call and vault flows. It has no ops or champion split.
 
 ```
 swap on a Hookit pool
@@ -48,18 +75,18 @@ swap on a Hookit pool
        0.35% of volume  BananaLabs     ─► paid by Hookit, outside these contracts
        0.30% of volume  Hookit
   └─ hook C calls DoninkCharityHook.afterSwapPlugin(ctx)
-       returns one intent: PAY(target, ctx.available)       100%, no split, no rebate
+       returns one intent: PAY(target, min(ctx.available, 2^128 - 1)) if positive
   └─ hook C settles PAY itself: PoolManager ERC-6909 claims of the quote currency move to `target`
 
 direct mode: target = the campaign's verified charity wallet
 X mode:      target = the campaign's DoninkXEscrowReceiver
                └─ anyone: vault.forward(campaignId, currency, true)   claims redeemed, campaign credited
                └─ anyone: vault.withdraw(...)         to the bound claim wallet, 48 h after the bind
-               └─ anyone: vault.sweepToFallback(...)  to the pre-named 501(c)(3)/DAF, after the sunset, if unclaimed
+               └─ anyone: vault.sweepToFallback(...)  to the pre-named 501(c)(3)/DAF, from sunset without a pre-sunset bind
 ```
 
-The plugin never holds, forwards or splits funds. How much reaches its slot is decided by Hookit's fee split and the
-slot's `potBps` at launch; the plugin pays out all of it.
+The plugin has no custody or recovery path. Never transfer tokens to it. How much reaches its slot is decided by Hookit's fee split and the
+slot's `potBps` at launch; the plugin requests the full amount up to the uint128 cap. Any excess lies outside the intent.
 
 ## DoninkCharityHook
 
@@ -71,8 +98,8 @@ Declaration (constants on the contract, repeated in the Workshop manifest):
 | caps | `CAP_AFTER_SWAP \| CAP_PAY` = `0x10001` |
 | hookApiMask | 2 |
 | maxSurchargeBps | 0 (no surcharge) |
-| launch gas (point 0) | 400,000 declared; 145,173 measured, all storage cold |
-| afterSwap gas (point 8) | 100,000 declared; 33,074 measured on a pool's first swap, 15,991 after |
+| launch gas (point 0) | 400,000 declared |
+| afterSwap gas (point 8) | 100,000 declared |
 | max intents at point 8 | 1 |
 | custody | none |
 
@@ -88,9 +115,9 @@ or the vault as payee, a slot without both capabilities, a vault not bound to th
 that is not the campaign's, a direct campaign whose charity is not verified, a payee that is not the campaign's route
 (the verified wallet, or the campaign's own receiver), and a payee without code.
 
-`afterSwapPlugin` authenticates, then returns `(0, [PAY(target, ctx.available)])`, or `(0, [])` when the allotment is
-zero. It makes no external call, has no loop and cannot revert for a launched pool. It emits `CharityFeeRouted(hook,
-poolId, charityId, quote, target, amount)` and keeps per-pool lifetime counters (`poolStats`). Every other callback is
+`afterSwapPlugin` authenticates, then returns `(0, [PAY(target, min(ctx.available, 2^128 - 1))])`, or `(0, [])` when the allotment is
+zero. It makes no external call, has no loop and has no further explicit revert for well-formed calls with sufficient gas. For positive amounts it emits `CharityFeeRouted(hook,
+poolId, charityId, quote, target, amount)` and keeps per-pool lifetime counters (`poolStats`). Every other post-launch pool callback is
 an authenticated no-op with the exact return shape. `predecessor()` is zero; `migrate` accepts only the ModuleRegistry
 and changes nothing.
 
@@ -108,8 +135,7 @@ advance) and its own balances.
 
 - `openDirectCampaign(charityId)`: the payee is the charity's registered wallet, fixed at opening.
   `disburse(campaignId, currency)` is permissionless, pays the whole balance to that wallet and stores a payout
-  record. Example: Campaign #1, The Aark Wildlife Rehabilitation and Education Center Inc., EIN 23-2090486, with the
-  wallet Endaoment gives for it.
+  record. Proposed first campaign (no ID reserved), The Aark Wildlife Rehabilitation and Education Center Inc., EIN 23-2090486, using a wallet to be confirmed by Endaoment.
 - `openXCampaign(xUserId, fallbackCharityId, sunsetDays)`: a claim escrow for the X profile with that numeric id,
   keyed by `keccak256(abi.encodePacked(xUserId))` (`xUserId` as a uint256). `sunsetDays` is 90 to 180, zero meaning
   90. The fallback must be verified and fallback-eligible. Fallback wallet and sunset are fixed at opening.
@@ -137,51 +163,20 @@ surplus, and only that surplus, to a campaign with `creditSurplus`. It cannot to
 
 | Who | Can | Cannot |
 | --- | --- | --- |
-| Registry admin (the Ledger) | register and revoke charities, set fallback eligibility, bind the plugin once, record a claim wallet (48 h timelock), cancel a pending bind, pause intake, credit unattributed surplus | withdraw, redirect or seize any credited balance; change a registered wallet, a campaign's payee, fallback or sunset, a final claim bind, or a launched pool's target |
-| Anyone | open campaigns, donate, forward, disburse, withdraw, sweep | choose where a payout goes |
-| The plugin | nothing in the vault | — |
+| Registry admin (Ledger after acceptance) | register and revoke charities, set fallback eligibility, bind the plugin once, record a claim wallet (48 h timelock), cancel a pending bind, pause intake, credit unattributed surplus | use a privileged withdrawal or change a registered wallet, a campaign's payee, fallback or sunset, a final claim bind, or a launched pool's target |
+| Anyone | open campaigns, select an eligible fallback at opening, donate, forward, disburse, withdraw, sweep | supply an arbitrary recipient at payout |
+| The plugin | read the vault route at launch | spend vault balances by special authority |
 
-What you trust the registry admin for: that the charities it registers are real, and that the claim wallet it records
-for an X profile is that charity's. A wrong bind is public for 48 hours (`ClaimWalletBound`) before any money can
-move, and only the admin can cancel it, so a compromised admin key is the main risk. Use the Ledger.
+The registry admin verifies charity identity, X ownership and wallet control off chain. Monitor `ClaimWalletBound` during the 48-hour challenge window. Only the current admin can cancel an incorrect bind.
 
-## Things that differ from the brief, or that you should know
+## Differences from the brief and integration limits
 
-1. **PAY is settled as ERC-6909 claims.** The verified hook C source settles a PAY intent with
-   `poolManager.transfer(to, quote.toId(), amount)`: the target receives PoolManager claims, not USDG or ETH. The
-   receiver therefore redeems its claims (unlock, burn, take) before forwarding. This was run against the live
-   PoolManager in the fork tests.
-2. **Direct mode needs a wallet that can use claims.** In direct mode the claims land on the charity wallet itself,
-   as the brief asks. A Safe can move them (`PoolManager.transfer`); a wallet that cannot will hold claims it cannot
-   spend. To turn them into tokens without trusting anyone, a wallet can transfer its claims to its direct campaign's
-   receiver and call `forward` then `disburse`. Confirm with the charity, or Endaoment, before launching a
-   direct-mode pool. If in doubt use X mode.
-3. **`beforeSwapPlugin` returns five words, not four.** The brief describes a struct of four static words; the live
-   interface's `BeforeSwapResult` has five fields and says "exactly 160 bytes". This package follows the live
-   interface. The plugin does not declare `CAP_BEFORE_SWAP`, so hook C never calls it either way.
-4. **Every campaign has a receiver**, direct ones too. It costs nothing extra and gives item 2 its way out.
-5. **Revocation does not reach back.** Revoking a charity stops new campaigns, new launches and new donations for it.
-   Balances already credited still go to the addresses fixed when their campaigns opened, and launched pools keep
-   paying their target. That is what "no admin function may redirect funds" costs.
-6. **The fee split is Hookit's.** The plugin cannot enforce 0.35%: it pays out what its slot is allotted. The slot's
-   `potBps` and Hookit's base split have to be set so that 0.35% of volume reaches it.
-7. **`HookPluginBase` is written here.** The SDK's base contract is not public; this one follows the brief's rules.
-
-## Build and test
-
-Everything needed is in the repository; no network is used.
-
-```sh
-forge build
-forge test
-forge fmt --check
-```
-
-Fork tests (Ink, live state; `INK_FORK_BLOCK` optionally pins a block):
-
-```sh
-INK_RPC_URL=https://rpc-gel.inkonchain.com forge test --match-contract InkForkTest -vv
-```
+1. **PAY delivers ERC-6909 claims.** The [builder review](REVIEW.md) describes Hook C settling via `poolManager.transfer(to, quote.toId(), amount)`. The receiver redeems claims through unlock, burn and take before forwarding. The Ink fork suite tests redemption separately from swap routing.
+2. **Direct wallets must handle claims.** Confirm the charity can move claims before launch. To convert them into tokens, the wallet can transfer its claims to the campaign receiver. Anyone can then call `forward` with redemption enabled followed by `disburse`. Both campaign kinds deploy a receiver at opening.
+3. **Two callback shapes differ.** The [bundled interface](src/interfaces/IHookPlugin.sol) uses five static words (160 bytes) for `beforeSwapPlugin`. The appendix specifies four. Both liquidity-after callbacks return zero and empty intents (96 bytes) where the appendix requests zero bytes. Confirm compatibility with Hookit. Only after-swap is subscribed after launch. The repository supplies its own `HookPluginBase`.
+4. **Revocation has limited scope.** It blocks new direct campaigns, direct launches and voluntary direct donations for that ID, plus new fallback selections. Existing X campaigns, forwarding, payouts and launched routes continue.
+5. **Hookit controls the fee split.** The plugin cannot enforce the 0.35% share. It requests the slot allotment up to the uint128 limit. Confirm the base split, rounding and `potBps` with Hookit.
+6. **Recipient restrictions depend on review.** Registry and claim wallet validation excludes only zero and the vault. The admin must independently exclude ops, BananaLabs and unrelated contracts. The [security notes](docs/INVARIANTS.md) explain the late-bind race and asset risks.
 
 ## Deployment
 

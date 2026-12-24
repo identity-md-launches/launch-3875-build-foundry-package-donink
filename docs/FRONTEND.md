@@ -2,12 +2,13 @@
 
 Chain: Ink, id 57073, RPC `https://rpc-gel.inkonchain.com`, explorer `https://explorer.inkonchain.com`.
 
-ABIs: `docs/abi/DoninkCharityHook.json`, `docs/abi/DoninkCharityVault.json`, `docs/abi/DoninkXEscrowReceiver.json`,
-`docs/abi/IHookPlugin.json`. They are the compiler's output for the sources in this repository; regenerate with
-`forge inspect <Contract> abi --json`.
+## Connect and verify
 
-The plugin and vault addresses exist after deployment. Read them from your deployment record, never hard-code a
-guess. Fixed Ink addresses: PoolManager `0x360E68faCcca8cA495c1B759Fd9EEe466db9FB32`, hook C
+Use the [plugin](abi/DoninkCharityHook.json), [vault](abi/DoninkCharityVault.json) and [receiver](abi/DoninkXEscrowReceiver.json) JSON arrays directly as ABIs. For SDK callers, [IHookPlugin](abi/IHookPlugin.json) contains the base callbacks. Consumers of the previous combined file that need `predecessor` or `migrate` should use [IHookPluginSuccessor](abi/IHookPluginSuccessor.json). Compare with compiler output from the repository root using `forge inspect DoninkCharityHook abi --json` and substitute each contract name in turn.
+
+Require chain 57073. Take the plugin, vault and deployment blocks from confirmed receipts. Check runtime code against the approved manifest, then verify `hook.vault()`, `vault.plugin()`, `hook.moduleRegistry()` and `vault.poolManager()`. Disable writes on mismatch. The plugin emits routing logs. Hook C is the indexed caller.
+
+Fixed Ink addresses: PoolManager `0x360E68faCcca8cA495c1B759Fd9EEe466db9FB32`, hook C
 `0x4b533C432516FC1Be4b0bAEFe6BFF0942AD87FfF`, USDG `0xe343167631d89B6Ffc58B88d6b7fB0228795491D` (6 decimals),
 $DONINK `0x3a1C386C736e640f85D72A384C52A006Bd3b3Bb8`. Native ETH is the zero address everywhere.
 
@@ -30,6 +31,8 @@ const initData = encodeAbiParameters(
   [2, campaignId, receiver],
 );
 ```
+
+Keep numeric IDs and token amounts as bigint, parsing decimal strings directly. The example hash is a test vector. Read the actual registry ID from `CharityRegistered`. Resolve the campaign ID and receiver from a confirmed opening event. Anyone can open a campaign, so a predicted next ID can belong to another subject by inclusion time. Check `campaignOfReceiver` and the campaign subject before sending funds.
 
 A pool id is `keccak256(abi.encode(PoolKey))`; pools are addressed as `(hook, poolId)` with hook = hook C.
 
@@ -75,16 +78,22 @@ Impact dashboard:
 | --- | --- |
 | Charity fees a pool has routed | `hook.poolStats(hookC, poolId)` → `(totalRouted, routedSwaps)` |
 | Where a pool's fees go | `hook.poolConfig(hookC, poolId)` → `(target, mode, launchedAt, charityId, campaignId, quote)` |
-| Raised by a campaign, ever | `vault.totalCredited(campaignId, currency)` |
-| Paid out by a campaign, ever | `vault.totalPaidOut(campaignId, currency)` |
+| Total credited, including surplus | `vault.totalCredited(campaignId, currency)` |
+| Gross vault payouts | `vault.totalPaidOut(campaignId, currency)` |
 | Held for a campaign now | `vault.balanceOf(campaignId, currency)` |
 | Waiting on a receiver, not yet forwarded | `PoolManager.balanceOf(receiver, uint256(uint160(currency)))` (ERC-6909 claims), plus the receiver's own ETH or token balance |
 | Payout history | `vault.payoutCount(campaignId)`, `vault.payoutAt(campaignId, i)` → `(currency, timestamp, reason, to, amount)` |
 | Everything the vault owes in a currency | `vault.totalLiabilities(currency)` |
 
-"Routed by the pool" and "credited to the campaign" differ by what is still waiting on the receiver. In direct mode
-the pool pays the charity wallet itself, so nothing shows in the vault for it: use `poolStats` and the wallet's
-PoolManager claim balance.
+### Reconcile the dashboard
+
+1. Backfill plugin and vault logs separately from their creation blocks in bounded block ranges. Keep chain, emitter, block hash, transaction hash and log index. Process in chain order, deduplicate retries and replay from the last common block on reorgs.
+2. Join each `CharityFeeRouted` to `CharityPoolConfigured` by hook and pool ID. Group by campaign and quote. A profile can have several campaigns and a campaign can have several pools. Flag a quote or target mismatch. Use 6 decimals for USDG and 18 for ETH. Never sum raw amounts across assets.
+3. Count only `Credited` for vault inflow. An empty forward emits only `ReceiverForwarded`. A positive forward emits both events for the same credit. `claimsRedeemed` can differ from net credit because the receiver may hold underlying funds and transfers may incur fees.
+4. Subtract `PaidOut.amount` per campaign and currency and compare with `balanceOf` at the same block. Use `recordIndex` to fetch the zero-based history entry. The caller triggers payment and `to` receives it. Outgoing transfer fees can reduce net proceeds.
+5. Keep routed intents, vault credits and gross payouts separate. In the README trace two intents total 5 USDG, one credit records 5 USDG and one payout debits 5 USDG. The closing balance is zero. Displaying 15 USDG raised would triple count the same value.
+
+In direct mode the wallet receives claims directly. Its total claim balance can include unrelated campaigns. The wallet can transfer claims to its campaign receiver for conversion via `forward` and `disburse`. Subsequent credit is a separate accounting stage. The receiver emits no DONINK events.
 
 Campaign and claim pages:
 
@@ -100,25 +109,23 @@ Campaign and claim pages:
 | Can it be swept now | `vault.isSweepable(campaignId)` |
 | Is intake paused | `vault.intakePaused()` |
 
-Suggested claim status for an X campaign: no claim → "Unclaimed, sunset on `sunsetAt`"; claim with
-`now < unlockAt` → "Claim pending, opens at `unlockAt`"; claim with `now >= unlockAt` → "Claimed by `wallet`".
+Show the profile bind and campaign payout status independently. Compare block time in seconds with `unlockAt` and `sunsetAt`. Show pending until unlock and refresh on cancellation. A pre-sunset pending bind blocks sweep. A late bind can make both actions available after unlock. Warn that the first successful payout empties that currency. Check for a positive balance as well as the two view flags. Neither expiry nor unlocking emits an event.
 
 ## Writes
 
-Everything below can be sent by any wallet. None of them lets the sender choose where money goes.
+Any wallet can submit these calls. The opener chooses the subject and eligible fallback. Payout callers cannot change destinations. Simulate from the connected account, wait for a successful receipt and refresh state. Use receipt logs for transaction results. Only `donateNative` takes ETH value.
 
 | Action | Call | Notes |
 | --- | --- | --- |
-| Donate an ERC-20 | `token.approve(vault, amount)` then `vault.donate(campaignId, token, amount)` | USDG first needs the approval. Returns what was credited. |
+| Donate an ERC-20 | `token.approve(vault, amount)` then `vault.donate(campaignId, token, amount)` | Approve only the required base units if allowance is short. Wait for approval confirmation. Read net credit from the receipt. |
 | Donate ETH | `vault.donateNative(campaignId)` with value | Do not send plain ETH to the vault: it reverts. |
-| Move a receiver's funds into the vault | `vault.forward(campaignId, currency, true)` | `true` redeems PoolManager claims first. Call once per currency. |
+| Move a receiver's funds into the vault | `vault.forward(campaignId, currency, true)` | `true` redeems PoolManager claims first. Use false for underlying only. Call separately per currency. |
 | Pay a direct campaign's charity | `vault.disburse(campaignId, currency)` | |
 | Pay a claimed X campaign | `vault.withdraw(campaignId, currency)` | Needs `isWithdrawable`. |
 | Sweep an unclaimed X campaign | `vault.sweepToFallback(campaignId, currency)` | Needs `isSweepable`. |
 | Open a campaign | `vault.openDirectCampaign(charityId)`, `vault.openXCampaign(xUserId, fallbackCharityId, sunsetDays)` | `sunsetDays` 0 or 90 to 180. |
 
-Registry admin only (the Ledger): `registerCharity`, `revokeCharity`, `setFallbackEligible`, `bindClaimWallet`,
-`cancelPendingBind`, `setIntakePaused`, `creditSurplus`, `transferRegistryAdmin`.
+Gate registry controls on the current `registryAdmin()`, including one-shot `bindPlugin`. Show `acceptRegistryAdmin` only to the pending nominee. Read the [full permission and failure table](API.md) for all actions. Disable opening and voluntary donations during pause. Hide voluntary direct donations after revocation. Forwarding and payouts remain available.
 
 ## Errors worth a message
 
@@ -135,12 +142,14 @@ Registry admin only (the Ledger): `registerCharity`, `revokeCharity`, `setFallba
 | `0x397027a2` | `SunsetNotReached(uint64 sunsetAt)` | The sunset is at `sunsetAt`. |
 | `0xcb3b8d1b` | `ClaimedBeforeSunset()` | This campaign was claimed; it cannot be swept. |
 | `0x4d63c252` | `NothingToPay()` | Nothing to pay in that currency. |
-| `0xb5c74a27` | `NothingReceived()` | The amount is zero. |
+| `0xb5c74a27` | `NothingReceived()` | No positive credit or surplus was measured. |
 | `0x03106d0d` | `UnexpectedNative()` | Use "Donate ETH"; do not send ETH to the vault address. |
 | `0x3f409f9a` | `TokenCallFailed()` | The token refused the transfer (allowance or balance). |
 | `0xf4b3b1bc` | `NativeTransferFailed()` | The recipient wallet refused ETH. |
 
 ## Example
+
+With viem, supply the plugin address as `hookAddress`, the plugin ABI as `hookAbi`, Hook C as `hookC`, a bytes32 `poolId` and bigint block bounds for one confirmed range. Read the totals at the end of the range. They include earlier history.
 
 ```ts
 import { createPublicClient, http, parseAbiItem } from "viem";
@@ -152,11 +161,11 @@ const routed = await client.getLogs({
   event: parseAbiItem(
     "event CharityFeeRouted(address indexed hook, bytes32 indexed poolId, bytes32 indexed charityId, address quote, address target, uint256 amount)",
   ),
-  args: { poolId },
-  fromBlock: deploymentBlock,
+  args: { hook: hookC, poolId },
+  fromBlock, toBlock,
 });
 
 const [totalRouted, routedSwaps] = await client.readContract({
-  address: hookAddress, abi: hookAbi, functionName: "poolStats", args: [hookC, poolId],
+  address: hookAddress, abi: hookAbi, functionName: "poolStats", args: [hookC, poolId], blockNumber: toBlock,
 });
 ```
