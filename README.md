@@ -15,8 +15,8 @@ Further reading: [docs/INVARIANTS.md](docs/INVARIANTS.md), [docs/WORKSHOP_CHECKL
 
 ## Status
 
-- `forge build`, `forge test` and `forge fmt --check` pass with solc 0.8.26, EVM cancun: 90 offline tests (unit, fuzz,
-  two invariants) plus 5 Ink fork tests that are skipped unless `INK_RPC_URL` is set.
+- The offline suite covers deployment, manifest generation, vault and plugin behavior, fuzz cases and invariants.
+  Five Ink fork tests use `INK_RPC_URL` and nine Ethereum fork tests use `MAINNET_RPC_URL` when configured.
 - The fork tests were run against live Ink state through `https://rpc-gel.inkonchain.com` and passed, including the
   live ModuleRegistry accepting this plugin's declaration and the receiver redeeming real USDG and ETH claims on the
   live PoolManager.
@@ -183,37 +183,71 @@ Fork tests (Ink, live state; `INK_FORK_BLOCK` optionally pins a block):
 INK_RPC_URL=https://rpc-gel.inkonchain.com forge test --match-contract InkForkTest -vv
 ```
 
-## Deployment (operator only)
+## Deployment
 
-`script/DeployDonink.s.sol` deploys the vault, then the plugin, binds the plugin and starts the handover of the
-registry admin to the Ledger. It refuses any chain but 57073 and reads the deployer key only from
-`DEPLOYER_PRIVATE_KEY`.
-
-Dry run, which sends nothing:
+Run the four deployment transactions in Forge's local EVM from a fresh shell. This dry run needs neither an RPC nor
+a private key.
 
 ```sh
-DEPLOYER_PRIVATE_KEY=0x... forge script script/DeployDonink.s.sol:DeployDonink \
-  --rpc-url https://rpc-gel.inkonchain.com
+forge script script/DeployDonink.s.sol:DeployDonink
 ```
 
-The script prints both addresses, the plugin codehash and the pending registry admin, then forge simulates the four
-transactions on chain (create, create, `bindPlugin`, `transferRegistryAdmin`). That second stage needs the deployer
-to hold ETH on Ink: with an unfunded key the script itself still runs and prints, and forge then stops at "lack of
-funds". To send the transactions, add `--broadcast`. To verify on the explorer afterwards (the explorer is Blockscout; these two commands were not run, so check its
-verification page for the current API URL):
+The script creates the vault with the deployer as its first admin, creates the hook with that vault, binds the hook,
+then nominates the Ledger with `transferRegistryAdmin`. It checks both pointers, the external dependencies and the
+pending admin. Forge prints the vault address, hook address, hook codehash and nominee. The simulation state expires
+when the command exits.
+
+### Parameters
+
+Set `DONINK_CHAIN_ID` explicitly to select a network deployment. The script compares it with the EVM chain ID before
+reading the key. Ink has a checked-in profile. Other network deployments require all three address overrides.
+The public profile and local defaults are in [DoninkDefaults.sol](script/config/DoninkDefaults.sol).
+
+| Input | Default for the local dry run | Network deployment or manifest |
+| --- | --- | --- |
+| `DONINK_CHAIN_ID` | Unset selects the dry-run profile on chain 31337 | Required for deployment. Set to `57073` for Ink. |
+| `DONINK_MODULE_REGISTRY` | A fresh local ModuleRegistry pointing to a local HookRegistry | Ink defaults to `0x91f1622D49a09Ce2904E8f98650393eB3dAA2470`. Both registries must have code. |
+| `DONINK_POOL_MANAGER` | A fresh local PoolManager mock | Ink defaults to `0x360E68faCcca8cA495c1B759Fd9EEe466db9FB32`. The address must have code. |
+| `DONINK_LEDGER` | The BananaLabs Ledger | Ink defaults to `0x506AEC168001d147af25844cCa71d53ca8235C52`. This address accepts the registry admin role. |
+| `DEPLOYER_PRIVATE_KEY` | Unused. Forge supplies the simulated sender, configurable with `--sender`. | Required for an explicit deployment target. The script reads the key from this variable. Its account must hold enough native currency for the four transactions. |
+| `INK_RPC_URL` | Unset | RPC passed to Forge with `--rpc-url`. The operator commands below use the Ink public endpoint. |
+| `DONINK_HOOK` | The deployment prints the simulated address. Manifest tests pass the instance directly. | Required by the standalone manifest script. Use the deployed plugin address on the selected RPC. |
+| `DONINK_MAX_POT_BPS` | `10000` | Optional Workshop ceiling in basis points, from 0 to 10000. The launch sets the actual slot share. |
+
+The script sends zero ETH with each transaction. The hook supplies its API, capabilities, surcharge, gas and intent
+limits to the manifest. Deployment has no fee or campaign parameters.
+
+### Ink dry run and operator broadcast
+
+In Bash, set the target and RPC, then enter the funded deployer's 0x-prefixed key at the hidden prompt.
+
+```bash
+export DONINK_CHAIN_ID=57073
+export INK_RPC_URL=https://rpc-gel.inkonchain.com
+read -rsp 'Deployer private key: ' DEPLOYER_PRIVATE_KEY
+echo
+export DEPLOYER_PRIVATE_KEY
+```
+
+Simulate against Ink and review the sender, constructor arguments, plugin binding and Ledger nomination.
 
 ```sh
-forge verify-contract <vault> src/DoninkCharityVault.sol:DoninkCharityVault --chain 57073 \
-  --verifier blockscout --verifier-url https://explorer.inkonchain.com/api/ \
-  --constructor-args $(cast abi-encode "c(address,address)" <deployer> 0x360E68faCcca8cA495c1B759Fd9EEe466db9FB32)
-forge verify-contract <hook> src/DoninkCharityHook.sol:DoninkCharityHook --chain 57073 \
-  --verifier blockscout --verifier-url https://explorer.inkonchain.com/api/ \
-  --constructor-args $(cast abi-encode "c(address,address)" 0x91f1622D49a09Ce2904E8f98650393eB3dAA2470 <vault>)
+forge script script/DeployDonink.s.sol:DeployDonink --rpc-url "$INK_RPC_URL" -vvvv
 ```
 
-Constructor arguments: vault `(registryAdmin = deployer, poolManager)`, plugin `(moduleRegistry, vault)`.
+For the team's authorized deployment, the following command broadcasts and waits for each confirmation in order.
 
-### After launch
+```sh
+forge script script/DeployDonink.s.sol:DeployDonink --rpc-url "$INK_RPC_URL" --slow --broadcast
+unset DEPLOYER_PRIVATE_KEY
+```
+
+Use the confirmed creation receipts for the deployed addresses. If the run stops after a confirmation, inspect
+the receipts and use Forge's `--resume` with the same broadcast settings to continue the recorded transaction list.
+Verify both contracts on the [Ink explorer](https://explorer.inkonchain.com). Use constructor arguments
+`(deployer, poolManager)` for the vault and `(moduleRegistry, vault)` for the plugin.
+
+### After deployment
 
 | Step | Who | Call |
 | --- | --- | --- |
@@ -226,15 +260,22 @@ Constructor arguments: vault `(registryAdmin = deployer, poolManager)`, plugin `
 
 ## Workshop manifest
 
-```sh
-DONINK_HOOK=0x<deployed plugin> forge script script/WorkshopManifest.s.sol:WorkshopManifest \
-  --rpc-url https://rpc-gel.inkonchain.com
+Use the RPC for the confirmed deployment and the hook address from its creation receipt. This read-only script
+checks the vault's binding and reads the runtime codehashes from that chain. The shell uses `jq` to save the JSON
+object from Forge's output.
+
+```bash
+read -rp 'Deployed DONINK plugin address: ' DONINK_HOOK
+export DONINK_HOOK
+set -o pipefail
+forge script script/WorkshopManifest.s.sol:WorkshopManifest --rpc-url "$INK_RPC_URL" --json \
+  | jq -e '.logs[0] | fromjson' > workshop-manifest.json
 ```
 
-It prints one JSON object: plugin address, the codehash the chain reports, caps, hookApiMask, the gas limits in
-`PluginLimitsDecl` shape, the packed limits word, the vault and its codehash. The script writes no file (the project
-grants no filesystem access); redirect the output. The codehash depends on the constructor arguments, so generate the
-manifest from the deployed plugin, not from a local build.
+The manifest includes the chain ID, plugin and vault addresses and hashes, ModuleRegistry, plugin API, caps, hook API
+mask, pot ceiling, surcharge, compatibility fields, custody, gas limits, intent limits and packed limits word.
+Compare `.codehash` with `cast codehash "$DONINK_HOOK" --rpc-url "$INK_RPC_URL"` before submission. For an offline
+check of the same fields against a freshly bound hook, run `forge test --match-contract ScriptsTest`.
 
 ## Limits
 

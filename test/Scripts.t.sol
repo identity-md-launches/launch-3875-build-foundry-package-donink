@@ -29,7 +29,10 @@ contract ScriptsTest is Test {
     }
 
     function test_deploy_vaultThenHook_bindsAndStartsTheHandover() public {
+        uint64 nonce = vm.getNonce(address(deployer));
         (DoninkCharityVault vault, DoninkCharityHook hook) = deployer.deploy(_config());
+        assertEq(address(vault), vm.computeCreateAddress(address(deployer), nonce), "vault deployed first");
+        assertEq(address(hook), vm.computeCreateAddress(address(deployer), nonce + 1), "plugin deployed second");
         assertEq(vault.plugin(), address(hook), "plugin bound");
         assertEq(address(hook.vault()), address(vault));
         assertEq(hook.moduleRegistry(), moduleRegistry);
@@ -40,6 +43,7 @@ contract ScriptsTest is Test {
         vm.prank(ledger);
         vault.acceptRegistryAdmin();
         assertEq(vault.registryAdmin(), ledger);
+        assertEq(vault.pendingRegistryAdmin(), address(0));
         vm.prank(address(deployer));
         vm.expectRevert(DoninkCharityVault.NotRegistryAdmin.selector);
         vault.registerCharity(keccak256("x"), ledger, false, 0);
@@ -56,9 +60,16 @@ contract ScriptsTest is Test {
         deployer.deploy(cfg);
     }
 
-    function test_run_refusesAnyChainButInk() public {
-        vm.expectRevert(abi.encodeWithSelector(DeployDonink.WrongChain.selector, block.chainid));
-        deployer.run();
+    function test_deploy_requiresCodeForExternalDependencies() public {
+        DeployDonink.Config memory cfg = _config();
+        cfg.poolManager = ledger;
+        vm.expectRevert(DeployDonink.BadConfig.selector);
+        deployer.deploy(cfg);
+
+        cfg = _config();
+        cfg.moduleRegistry = address(new MockModuleRegistry(ledger));
+        vm.expectRevert(DeployDonink.BadConfig.selector);
+        deployer.deploy(cfg);
     }
 
     function test_inkConfig_usesTheBriefsAddresses() public view {
@@ -103,5 +114,19 @@ contract ScriptsTest is Test {
     function test_manifest_refusesAnAddressWithoutCode() public {
         vm.expectRevert(WorkshopManifest.HookHasNoCode.selector);
         manifest.build(DoninkCharityHook(makeAddr("nothing here")));
+    }
+
+    function test_manifest_requiresTheBoundPlugin() public {
+        (DoninkCharityVault vault,) = deployer.deploy(_config());
+        DoninkCharityHook other = new DoninkCharityHook(moduleRegistry, address(vault));
+        vm.expectRevert(WorkshopManifest.HookNotBound.selector);
+        manifest.build(other);
+    }
+
+    function test_manifest_usesConfiguredPotLimitInBasisPoints() public {
+        (, DoninkCharityHook hook) = deployer.deploy(_config());
+        assertEq(vm.parseJsonUint(manifest.build(hook, 3500), ".maxPotBps"), 3500);
+        vm.expectRevert(WorkshopManifest.InvalidMaxPotBps.selector);
+        manifest.build(hook, 10_001);
     }
 }
